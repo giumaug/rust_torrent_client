@@ -4,6 +4,7 @@ use tokio::net::UdpSocket;
 use tokio::time::timeout;
 use std::time::Duration;
 use serde_bencode::ser;
+use serde_bytes::ByteBuf;
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
 type Result<T> = std::result::Result<T, Error>;
@@ -35,16 +36,18 @@ struct GetPeersRes {
 struct GpResArgs {
   #[serde(with = "serde_bytes")]
   id: Vec<u8>,
-  #[serde(default, deserialize_with = "serde_bytes::deserialize")]
-  token: Option<Vec<u8>>,
-  values: Option<Vec<Vec<u8>>>,
+  //#[serde(default, deserialize_with = "serde_bytes::deserialize")]
+  //token: Option<Vec<u8>>,
+  #[serde(default)]
+  token: Option<ByteBuf>,
+  values: Option<Vec<ByteBuf>>,
   #[serde(default, deserialize_with = "serde_bytes::deserialize")]
   nodes: Option<Vec<u8>>,
 }
 
 pub struct DhtNode
 {
-  pub id: [u8; 20],
+  pub id: Vec<u8>,
   pub addr: SocketAddr,
 }
 
@@ -59,14 +62,14 @@ pub struct NodePeer
   pub nodes: Option<Vec<DhtNode>>,
 }
 
-pub async fn find_peers(info_hash: &Vec<u8>, node_id: [u8; 20], addr: &SocketAddr) -> Result<NodePeer> {
+pub async fn find_peers(info_hash: &Vec<u8>, node_id: &Vec<u8>, addr: &SocketAddr) -> Result<NodePeer> {
   let request = GetPeersReq {
     t: "aa".into(),
     y: "q".into(),
     q: "get_peers".into(),
     a: GpReqArgs {
-      id: node_id.to_vec(),
-      info_hash: info_hash.to_vec(),
+      id: node_id.clone(),
+      info_hash: info_hash.clone(),
     },
   };
 
@@ -128,9 +131,10 @@ pub async fn find_peers(info_hash: &Vec<u8>, node_id: [u8; 20], addr: &SocketAdd
    Ok(node_peer)
 }
 
-fn parse_peers(values: Vec<Vec<u8>>) -> Vec<DhtPeer> {
+fn parse_peers(values: Vec<ByteBuf>) -> Vec<DhtPeer> {
   values
-  .iter()
+      .iter()
+  //.chunks(6)
   .filter(|v| v.len() == 6) 
   .map(|v| {
     let ip = Ipv4Addr::new(v[0], v[1], v[2], v[3]);
@@ -149,11 +153,11 @@ fn parse_nodes(values: Vec<u8>) -> Vec<DhtNode> {
         let ip = Ipv4Addr::new(v[20], v[21], v[22], v[23]);
         let port = u16::from_be_bytes([v[24], v[25]]);
         let sock_addr = SocketAddr::new(IpAddr::V4(ip), port);
-        let mut node_id = [0u8; 20];
-        node_id.copy_from_slice(&v_node_id[0..20]);
+        //let mut node_id = [0u8; 20];
+        //node_id.copy_from_slice(&v_node_id[0..20]);
 
         DhtNode { 
-          id: node_id,
+          id: v_node_id,
           addr: sock_addr,
         }
       })

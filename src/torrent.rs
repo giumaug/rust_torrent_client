@@ -132,7 +132,7 @@ pub struct Torrent {
 }
 
 impl Torrent {
-    pub fn new() -> Self {
+    pub fn new(block_size: u32, parallel_reqs_num :u8) -> Self {
         Self {
             name: String::new(),
             peer_id: Vec::new(),
@@ -142,8 +142,8 @@ impl Torrent {
             pieces_num: 0,
             pieces_hash: Vec::new(),
             interval: 0,
-            block_size: 0,       // 16384;
-            parallel_reqs_num: 0,
+            block_size,
+            parallel_reqs_num,
             thread_num: 0,
             rcv_pieces_num: Mutex::new(0),
             status: Mutex::new(DownloadStatus::NotDownloaded),
@@ -160,7 +160,7 @@ impl Torrent {
     }
     pub async fn store_pieces(&self, downloaded_file_path: &str) -> Result<()> {
         let mut stored_pieces = 0;
-        let file_name = downloaded_file_path.to_owned() + "\\" + &self.name;
+        let file_name = downloaded_file_path.to_owned() + "/" + &self.name;
         let mut file = File::create(file_name).await?;
 
         while stored_pieces < self.pieces_num {
@@ -182,7 +182,7 @@ impl Torrent {
                 .await else {
                 return Err("Failed to read pear info".into());
             };
-            *guard.get() == DownloadStatus::NotDownloaded;
+            *guard.get_mut() = DownloadStatus::NotDownloaded;
             peer.blocks_buffer.selected_piece = false;
             debug!("{:?}:{:?} releasing piece {:?}", peer.addr.ip(), peer.addr.port(), peer.piece_index);
             return Ok(true);
@@ -192,7 +192,7 @@ impl Torrent {
     async fn select_peace(&self, peer_session: &mut PeerSession, peer: &mut Peer) -> Result<(bool)> {
         let mut piece_found = false;
         let mut end_search = false;
-        let blocks_count = self.last_piece_length / self.block_size;
+        let blocks_count = self.piece_length / self.block_size;
         let last_blocks_count = self.last_piece_length / self.block_size;
         let mut start_index = peer.piece_index;
         let remote_addr: SocketAddr = peer_session.stream.peer_addr()?;
@@ -201,7 +201,8 @@ impl Torrent {
             let piece_byte = peer.piece_index / 8;
             let piece_bit = peer.piece_index % 8;
             let piece_present = (peer.available_pieces[piece_byte as usize] & (128 >> piece_bit)) > 0;
-            let  Some(mut guard) = self.pieces_status.get_async(&peer.piece_index)
+
+            let Some(mut guard) = self.pieces_status.get_async(&peer.piece_index)
                 .await else {
                 return Err("Failed to read pear info".into());
             };
@@ -218,39 +219,46 @@ impl Torrent {
                     peer.blocks_buffer.selected_piece = false;
                 }
             }
-            if (piece_found) {
-                let blocks = match peer.piece_index == self.pieces_num - 1 { true => last_blocks_count, false => blocks_count };
-                let length = match peer.piece_index == self.pieces_num - 1 { true => self.last_piece_length, false => self.piece_length };
-                let reqs_num = match blocks < self.parallel_reqs_num as u32  { true => blocks, false => self.parallel_reqs_num as u32};
-                let blocks_buffer = BlocksBuffer::new(length, blocks);
-                peer.blocks_buffer = blocks_buffer;
-                for i in 0 .. reqs_num {
-                    let payload = Some(Message::make_request_payload(peer.piece_index, (i * self.block_size), self.block_size));
-                    let request = Message {
-                        id: MessageId::Request,
-                        length: 13,
-                        payload: payload,
-                    };
-                    debug!("{:?}:{:?}: Sending1 index = {:?} begin = {:?}",
-                        remote_addr.ip(),
-                        remote_addr.port(),
-                        peer.piece_index,
-                        (i * self.block_size));
-                    peer_session.send(request);
-                }
-                peer.blocks_buffer.index = reqs_num - 1;
-
-            } else {
-                debug!("{:?}:{:?}: no piece found", remote_addr.ip(), remote_addr.port());
-            }
         }
+        if (piece_found) {
+            let blocks = match peer.piece_index == self.pieces_num - 1 { true => last_blocks_count, false => blocks_count };
+            let length = match peer.piece_index == self.pieces_num - 1 { true => self.last_piece_length, false => self.piece_length };
+            let reqs_num = match blocks < self.parallel_reqs_num as u32  { true => blocks, false => self.parallel_reqs_num as u32};
+            let mut blocks_buffer = BlocksBuffer::new(length, blocks);
+            blocks_buffer.selected_piece = true;
+            peer.blocks_buffer = blocks_buffer;
+            for i in 0 .. reqs_num {
+                let payload = Some(Message::make_request_payload(peer.piece_index, (i * self.block_size), self.block_size));
+                let request = Message {
+                    id: MessageId::Request,
+                    length: 13,
+                    payload: payload,
+                };
+                debug!("{:?}:{:?}: Sending1 index = {:?} begin = {:?}",
+                    remote_addr.ip(),
+                    remote_addr.port(),
+                    peer.piece_index,
+                    (i * self.block_size));
+
+                if let Err(err) = peer_session.send(request).await {
+                    if let Err(cleanup_err) = self.release_pending_pieces(peer).await {
+                        error!("Failed to release pending pieces during cleanup: {:?}", cleanup_err);
+                    }
+                    return Err(err.into());
+                }
+            }
+            peer.blocks_buffer.index = reqs_num - 1;
+        } else {
+            debug!("{:?}:{:?}: no piece found", remote_addr.ip(), remote_addr.port());
+        }
+        debug!("{:?}:{:?}: selected piece {:?}", remote_addr.ip(), remote_addr.port(),peer.piece_index);
         Ok((piece_found))
     }
     pub async fn download(mut self: Arc<Self>, torrent_file_path: &str, dht_bootstrap_addr : SocketAddr, downloaded_file_path: &str) -> Result<()> {
-        //let mut torrent_arc = Arc::new(self);
         let metainfo = self.parse_torrent_file(torrent_file_path)?;
         let bencoded_info: Vec<u8> = serde_bencode::to_bytes(&metainfo.info)?;
         if let Some(inner) = Arc::get_mut(&mut self) {
+            inner.peer_id = String::from("a1a2a3a4a5a6a6a7a8a9").into_bytes();
             inner.info_hash = Sha1::digest(&bencoded_info).to_vec();
             inner.name = metainfo.info.name;
             inner.piece_length = metainfo.info.piece_length;
@@ -259,7 +267,7 @@ impl Torrent {
             let add_last_piece = if (length % inner.piece_length as i64) > 0 { 1 } else { 0 };
             inner.pieces_num = (length / inner.piece_length as i64 + add_last_piece) as u32;
             inner.pieces_hash = metainfo.info.pieces.into_vec();
-            for i in 1..= inner.pieces_num {
+            for i in 0..= inner.pieces_num -1  {
                 let piece_status = DownloadStatus::NotDownloaded;
                 inner.pieces_status.insert_async(i, piece_status).await.map_err(|_| "Failed to insert into map")?;
             }
@@ -270,7 +278,7 @@ impl Torrent {
         let torrent = Arc::clone(&self);
         let handle = tokio::spawn(async move {
             if let Err(e) = torrent.store_pieces(&downloaded_file_path_owned).await {
-                // Nothing to do, just catch the error.
+                debug!("Error storing file");
             }
         });
         handles.push(handle);
@@ -279,26 +287,27 @@ impl Torrent {
         let node_id: [u8; 20] = make_node_id();
         let mut dht_node_stack: Vec<DhtNode> = Vec::new();
         let boot_node = DhtNode {
-            id: make_node_id(),
+            id: self.peer_id.clone(),
             addr: dht_bootstrap_addr,
         };
         dht_node_stack.push(boot_node);
         while *self.status.lock().await != DownloadStatus::Downloaded {
-            while !dht_node_stack.is_empty() || *self.status.lock().await != DownloadStatus::Downloaded {
+            while !dht_node_stack.is_empty() && *self.status.lock().await != DownloadStatus::Downloaded {
                 let Some(node) = dht_node_stack.pop() else {
                     return Err("Unexpected error".into());
                 };
-                match find_peers(&self.info_hash, node_id, &node.addr).await {
+                match find_peers(&self.info_hash, &self.peer_id, &node.addr).await {
                     Ok(node_peer) => {
                         if node_peer.peers.is_some() {
                             let dht_peers = node_peer.peers.unwrap_or(Vec::new());
                             for peer in dht_peers {
                                 let torrent = Arc::clone(&self);
-                                //TEMP HACK TO DEBUG A SINGLE THREAD
-                                if self.threads_map.len() == 0 {
+                                let tcp_addr = peer.addr.ip().to_string() + ":" + &peer.addr.port().to_string();
+                                if !self.threads_map.contains_async(&tcp_addr).await {
                                     let handle = tokio::spawn(async move {
                                         if let Err(e) = torrent.download_from_peer(&peer.addr).await {
                                             // Nothing to do, just catch the error.
+                                            debug!("Error on thread: {:?}", e);
                                         }
                                     });
                                     handles.push(handle);
@@ -340,15 +349,24 @@ impl Torrent {
         let blocks_count = (self.piece_length / self.block_size);
         let last_piece_blocks_count = self.last_piece_length / self.block_size;
         let stream: TcpStream;
+
         debug!("calling {}:{}",peer_addr.ip(),peer_addr.port());
-        let mut peer_session = PeerSession::connect(peer_addr).await?;
+        let mut peer_session = PeerSession::connect(&peer_addr).await?;
+        debug!("connected {}:{}",peer_addr.ip(),peer_addr.port());
+        debug!("starting handshake {}:{}",peer_addr.ip(),peer_addr.port());
         peer_session.handshake(&self.info_hash, &self.peer_id).await?;
+        debug!("handshake {}:{}",peer_addr.ip(),peer_addr.port());
 
         let mut status = self.status.lock().await;
         if (*status != DownloadStatus::Downloaded && *status != DownloadStatus::Downloading) {
             *status = DownloadStatus::Downloading;
         }
+        drop(status);
+
+        debug!("before bitfield {}:{}",peer_addr.ip(),peer_addr.port());
         let bitfield =peer_session.receive().await?;
+        debug!("after bitfield {}:{}",peer_addr.ip(),peer_addr.port());
+
         if bitfield.id != MessageId::Bitfield {
             return Err("Unexpected error".into());
         }
@@ -360,7 +378,9 @@ impl Torrent {
             length: 1,
             payload: None,
         };
-        peer_session.send(interested).await?;
+        peer_session.send(interested).await.map_err(|err| {
+            err
+        })?;
         let blocks_buffer = BlocksBuffer::new(self.piece_length,
                                               (self.piece_length / self.block_size));
         let mut peer = Peer::new(blocks_buffer, payload, peer_addr.clone());
@@ -369,13 +389,22 @@ impl Torrent {
         let mut exit = false;
         let mut available_pieces = false;
         while *self.status.lock().await != DownloadStatus::Downloaded && !exit {
-            let message =peer_session.receive().await?;
+            let message = match peer_session.receive().await {
+                Ok(msg) => msg,
+                Err(err) => {
+                    if let Err(cleanup_err) = self.release_pending_pieces(&mut peer).await {
+                        error!("Failed to release pending pieces during cleanup: {:?}", cleanup_err);
+                    }
+                    return Err(err.into());
+                }
+            };
+
             match message.id {
                 MessageId::Unchoke => {
                     debug!("{}:{} UNCHOKE",peer_addr.ip(),peer_addr.port());
                     if (peer.status == PeerStatus::Chocked) {
                         available_pieces = self.select_peace(&mut peer_session, &mut peer).await?;
-                        peer.status = PeerStatus::Chocked;
+                        peer.status = PeerStatus::Unchocked;
                     }
                 }
                 MessageId::Empty => {
@@ -388,15 +417,7 @@ impl Torrent {
                     if (peer.status == PeerStatus::Unchocked) {
                         peer.status = PeerStatus::Chocked;
                         if (peer.blocks_buffer.selected_piece) {
-
-
-                            let Some(mut guard) = self.pieces_status.get_async(&peer.piece_index)
-                                .await else {
-                                return Err("Failed to read pear info".into());
-                            };
-                            *guard.get() == DownloadStatus::NotDownloaded;
-                            peer.blocks_buffer.selected_piece = false;
-                            debug!("{:?}:{:?} releasing piece {:?}", peer.addr.ip(), peer.addr.port(), peer.piece_index);
+                            self.release_pending_pieces(&mut peer).await?;
                         }
                     }
                 }
@@ -405,10 +426,13 @@ impl Torrent {
                     let Some(payload) = message.payload else {
                         return Err("Unexpected error".into());
                     };
-                    let new_piece_index = (payload[0] << 24)
-                        + (payload[1] << 16)
-                        + (payload[2] << 8)
-                        + payload[3] << 24;
+                    if payload.len() < 4 {
+                        return Err("Unexpected error".into());
+                    }
+                    let new_piece_index = ((payload[0] as u32) << 24)
+                        + ((payload[1] as u32) << 16)
+                        + ((payload[2] as u32) << 8)
+                        + (payload[3] as u32);
                     let new_piece_byte = new_piece_index / 8;
                     let new_piece_bit = new_piece_index % 8;
                     peer.available_pieces[new_piece_byte as usize] &= (1 << new_piece_bit);
@@ -425,22 +449,22 @@ impl Torrent {
                     let Some(payload) = message.payload else {
                         return Err("Unexpected error".into());
                     };
-                    let index = (payload[0] << 24) as u32
-                        + (payload[1] << 16) as u32
-                        + (payload[2] << 8) as u32
-                        + (payload[3] << 24) as u32;
-                    let begin = (payload[4] << 24) as u32
-                        + (payload[5] << 16) as u32
-                        + (payload[6] << 8) as u32
-                        + (payload[7] << 24) as u32;
+                    let index = ((payload[0] as u32) << 24)
+                        + ((payload[1] as u32) << 16)
+                        + ((payload[2] as u32) << 8)
+                        + ((payload[3] as u32));
+                    let begin = ((payload[4] as u32) << 24)
+                        + ((payload[5] as u32) << 16)
+                        + ((payload[6] as u32) << 8)
+                        + ((payload[7] as u32));
                     debug!("{}:{} Received index {} begin {}", peer_addr.ip(), peer_addr.port(), index, begin);
                     if peer.piece_index == index {
                         peer.blocks_buffer.num += 1;
-                        for i in 0 .. self.block_size as usize {
-                            peer.blocks_buffer.data[i + begin as usize] = payload[i];
+                        for i in 0 .. self.block_size  as usize {
+                            peer.blocks_buffer.data[i + begin as usize] = payload[i + 8];
                         }
                         peer.blocks_buffer.status[begin as usize / self.block_size as usize] = true;
-                        let mut piece_hash = vec![0,20];
+                        let mut piece_hash = vec![0; 20];
                         if peer.blocks_buffer.num == blocks {
                             for i in 0 .. 20 {
                                 piece_hash[i] = self.pieces_hash[(index * 20) as usize + i];
@@ -453,7 +477,7 @@ impl Torrent {
                                     .await else {
                                     return Err("Failed to read pear info".into());
                                 };
-                                *guard.get() == DownloadStatus::Downloaded;
+                                *guard.get_mut() = DownloadStatus::Downloaded;
 
                                 let piece_buffer = PieceBuffer {
                                     index: peer.piece_index,
@@ -470,13 +494,17 @@ impl Torrent {
                             }
                             else {
                                 debug!("{}:{} Hash error on piece {}", peer_addr.ip(), peer_addr.port(), peer.piece_index);
+                                self.release_pending_pieces(&mut peer).await?;
                             }
                             peer.blocks_buffer.num = 0;
                             peer.piece_index = (peer.piece_index + 1) % self.pieces_num;
-                            available_pieces = self.select_peace(&mut peer_session, &mut peer).await?
+                            available_pieces = self.select_peace(&mut peer_session, &mut peer).await.map_err(|err| {
+                                debug!("Error: {:?}", err);
+                                err
+                            })?;
                         } else {
                             peer.blocks_buffer.index += 1;
-                            if peer.blocks_buffer.index > blocks {
+                            if peer.blocks_buffer.index >= blocks {
                                 peer.blocks_buffer.index = 0;
                             }
                             if (peer.status == PeerStatus::Unchocked && peer.blocks_buffer.status[peer.blocks_buffer.index as usize] == false) {
@@ -490,8 +518,8 @@ impl Torrent {
                                     peer_addr.ip(),
                                     peer_addr.port(),
                                     peer.piece_index,
-                                    (peer.piece_index * self.block_size));
-                                peer_session.send(request);
+                                    (peer.blocks_buffer.index * self.block_size));
+                                peer_session.send(request).await?;
                             }
                         }
                     }

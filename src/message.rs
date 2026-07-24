@@ -6,6 +6,7 @@ use tokio::io::AsyncReadExt;
 use std::time::Duration;
 use tokio::time::timeout;
 use bytes::{Buf, BufMut, Bytes, BytesMut};
+use tracing::debug;
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
 type Result<T> = std::result::Result<T, Error>;
@@ -51,7 +52,7 @@ pub struct Message {
 
 impl Message {
     pub fn make_request_payload (index :u32, begin: u32, block_size: u32) -> Vec<u8> {
-        let mut payload:Vec<u8> = vec![12];
+        let mut payload:Vec<u8> = vec![0u8; 12];
         payload[0] = (index >> 24) as u8;
         payload[1] = ((index >> 16) & 0xff) as u8;
         payload[2] = ((index >> 8) & 0xff) as u8;
@@ -100,8 +101,8 @@ impl PeerSession {
 
     pub async fn send(&mut self, message: Message) -> Result<()> {
         let mut buffer = BytesMut::with_capacity(5);
-        buffer.put_u8(message.id as u8);
         buffer.put_u32(message.length);
+        buffer.put_u8(message.id as u8);
 
         //Two options to manage the optional payload:
         // 1) Zero allocation fallback using a slice reference
@@ -132,7 +133,12 @@ impl PeerSession {
             let mut payload: Option<Vec<u8>> = None;
             let mut length_buf = [0u8; 4];
             self.stream.read_exact(&mut length_buf).await?;
+            
             let length = u32::from_be_bytes(length_buf);
+            length.checked_sub(1).ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::InvalidData, "Payload length underflow")
+            })? as usize;
+            
             let mut id_buf = [0u8; 1];
             self.stream.read_exact(&mut id_buf).await?;
             let id = id_buf[0];
