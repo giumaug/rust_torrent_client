@@ -48,6 +48,7 @@ pub struct DhtNode
   pub id: [u8; 20],
   pub dist: [u8; 20],
   pub addr: SocketAddr,
+  pub queried: bool,
 }
 
 pub struct DhtPeer
@@ -233,7 +234,7 @@ fn parse_nodes(values: Vec<u8>, info_hash: &Vec<u8>) -> Result<Vec<DhtNode>> {
           id: v_node_id,
           addr: sock_addr,
           dist,
-
+          queried: false,
         })
       })
      .collect()

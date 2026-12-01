@@ -1,6 +1,8 @@
 use std::fs;
-use std::net::{SocketAddr, SocketAddrV4};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::num::NonZeroU16;
 use std::sync::Arc;
+use crab_nat::{InternetProtocol, PortMapping, PortMappingOptions};
 use scc::HashMap;
 use serde::{Deserialize, Serialize};
 use serde_bytes::ByteBuf;
@@ -48,8 +50,11 @@ pub struct Config {
     pub ann_reques_num: u8,
     pub dht_bootstrap_addr: Vec<SocketAddrV4>,
     pub  node_table_size: u8,
-    pub listening_port: u16,
+    pub local_listening_port: u16,
+    pub public_listening_port: u16,
     pub announce_interval: u16,
+    pub local_ip: Ipv4Addr,
+    pub gateway_ip: Ipv4Addr,
 }
 
 pub struct Torrent {
@@ -65,7 +70,8 @@ pub struct Torrent {
     pieces_status: HashMap<u32, crate::torrent::download::DownloadStatus>,
     download : Download,
     upload: Upload,
-    pieces_stored: Arc<RwLock<Vec<u32>>>,
+    //pieces_stored: Arc<RwLock<Vec<u32>>>,
+    pieces_stored: RwLock<Vec<u32>>,
 }
 
 struct PieceBuffer {
@@ -93,7 +99,8 @@ impl Torrent {
         let pieces_num = (length / piece_length as i64 + add_last_piece) as u32;
         let download = Download::new(pieces_num);
         let pieces_status :  HashMap<u32, DownloadStatus> = HashMap::new();
-        let pieces_stored: Arc<RwLock<Vec<u32>>> = Arc::new(RwLock::new(Vec::new()));
+        //let pieces_stored: Arc<RwLock<Vec<u32>>> = Arc::new(RwLock::new(Vec::new()));
+        let pieces_stored: RwLock<Vec<u32>> = RwLock::new(Vec::new());
         let mut upload  = Upload::new();
         let std_file = std::fs::File::open("")?;
         let file = File::from_std(std_file);
@@ -116,6 +123,14 @@ impl Torrent {
     }
 
     pub async fn start(self: Arc<Self>, file_path: &'static str) -> Result<()> {
+
+        let local_listening_port = NonZeroU16::new(self.config.local_listening_port).unwrap();
+        let public_listening_port = NonZeroU16::new(self.config.public_listening_port).unwrap();
+        let mapping = enable_port_map(self.config.gateway_ip,
+            self.config.local_ip,
+            local_listening_port,
+            public_listening_port).await?;
+
         let mut handles = Vec::new();
         let torrent = Arc::clone(&self);
         let handle = tokio::spawn(async move {
@@ -142,11 +157,41 @@ impl Torrent {
                 }
             }
         }
-
+        disable_port_map(mapping).await?;
         Ok(())
     }
 
     pub fn stop(&self) -> Result<()> {
         Ok(())
     }
+}
+
+pub async fn enable_port_map(gateway_ip: Ipv4Addr,
+                             local_ip: Ipv4Addr,
+                             local_listening_port: NonZeroU16,
+                             public_listening_port: NonZeroU16) -> Result<(PortMapping)> {
+    let options = PortMappingOptions {
+        external_port: Some(public_listening_port),
+        ..Default::default()
+    };
+    let mapping = PortMapping::new(
+        gateway_ip.into(),
+        local_ip.into(),
+        InternetProtocol::Tcp,
+        local_listening_port,
+        options,
+    ).await?;
+
+    let assigned_external = mapping.external_port();
+    debug!("Internal port: {}", local_listening_port);
+    debug!("Assigned external port: {}", assigned_external);
+    if assigned_external != local_listening_port.get() {
+        return Err("Port already in use".into());
+    }
+    Ok((mapping))
+}
+
+pub async fn disable_port_map(mapping: PortMapping) -> Result<()> {
+    mapping.try_drop().await.map_err(|(err, _)| format!("{err:?}"))?;
+    Ok(())
 }

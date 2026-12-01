@@ -221,6 +221,7 @@ impl Torrent {
                 id: peer_id,
                 dist: [0u8; 20],
                 addr: addr,
+                queried: false,
             };
             dht_node_stack.push(boot_node);
         }

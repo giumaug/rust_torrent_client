@@ -1,5 +1,5 @@
 use super::{PieceBuffer, Torrent};
-use std::net::{SocketAddr, SocketAddrV4};
+use std::net::{SocketAddr, SocketAddrV4, IpAddr};
 use std::sync::Arc;
 use super::dht::DhtNode;
 use super::dht::find_peers;
@@ -11,18 +11,22 @@ use tracing::{error, debug, instrument};
 use std::mem;
 use tokio::net::{TcpListener, TcpStream};
 use crate::torrent::message::{Message, MessageId, PeerSession};
-use std::time::Duration;
 use scc::Queue;
 use tokio::fs::File;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::time::sleep;
 use tokio::sync::{Mutex, Notify};
+use tokio::time::{Duration, Instant};
+use std::{net::Ipv4Addr, num::NonZeroU16};
+use std::num::NonZeroI16;
+use crab_nat::{InternetProtocol, PortMapping, PortMappingOptions};
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
 type Result<T> = std::result::Result<T, Error>;
 
 struct NodesTable {
     list: Vec<DhtNode>,
+    //map: HashMap<[u8; 20], bool>,
     map: HashMap<[u8; 20], bool>,
     error: HashSet<SocketAddr>,
 }
@@ -40,6 +44,7 @@ pub struct PieceRequest {
 pub struct Upload {
     pieces_queue: Queue<Arc<PieceRequest>>,
     pieces_stored_index: u32,
+    port_mapping_opt: Option<PortMapping>,
 }
 
 impl Upload {
@@ -47,6 +52,7 @@ impl Upload {
         Self {
             pieces_queue: Queue::new(),
             pieces_stored_index: 0,
+            port_mapping_opt: None,
         }
     }
 }
@@ -107,7 +113,7 @@ impl Torrent {
         });
         handles.push(handle);
 
-        let listener = TcpListener::bind(("0.0.0.0", self.config.listening_port)).await?;
+        let listener = TcpListener::bind(("0.0.0.0", self.config.local_listening_port)).await?;
         //loop {
             let (socket, addr) = listener.accept().await?;
             let peer_addr = socket.peer_addr()?;
@@ -235,6 +241,8 @@ impl Torrent {
             return Err(err.into());
         }
 
+        let broadcast_period = Duration::from_secs(5);
+        let mut last_broadcast = Instant::now();
         let mut interested = true;
         while interested {
             let message = match peer_session.receive().await {
@@ -243,12 +251,15 @@ impl Torrent {
                     return Err(err.into());
                 }
             };
-            let guard = self.pieces_stored.read().await;
-            if guard.len() as u32 > pieces_stored_index {
-                self.have_broadcast(pieces_stored_index, &mut peer_session).await?;
+
+            if last_broadcast.elapsed() >= broadcast_period {
+                let guard = self.pieces_stored.read().await;
+                if guard.len() as u32 > pieces_stored_index {
+                    self.have_broadcast(pieces_stored_index, &mut peer_session).await?;
+                }
+                drop(guard);
+                last_broadcast = Instant::now();
             }
-            drop(guard);
-            //verificare se questo lock crea problemi di performance!!!!!!!!!!!!
 
             match message.id {
                 MessageId::Request => {
@@ -367,7 +378,7 @@ impl Torrent {
 
                                                 //node_table.map.remove(&old_node.id);
                                                 if let Some(unqueried) = node_table.map.remove(&old_node.id) {
-                                                    if !unqueried {
+                                                    if !unqueried  {
                                                         node_replaced.insert(node_addr_copy, old_node);
                                                     }
                                                 }
@@ -399,6 +410,7 @@ impl Torrent {
                             id: node.id,
                             dist: node.dist,
                             addr: node.addr,
+                            queried: false,
                         };
                         clean_list.push(node_copy);
                     }
@@ -407,6 +419,7 @@ impl Torrent {
                 for (value) in &node_table.error {
                     if node_replaced.contains_key(&value) {
                         if let Some(node) = node_replaced.remove(&value) {
+                            //Che senso ha rimettere il nodo andato in errore???? Sembra BUG!!!!!
                             let node_id_copy = node.id.clone();
                             node_table.map.insert(node_id_copy, false);
                             clean_list.push(node);
@@ -421,7 +434,7 @@ impl Torrent {
                     if index < self.config.ann_reques_num {
                         let node_id = &node_table.list[i as usize].id;
                         if let Some(unqueried) = node_table.map.get(node_id) {
-                            if !*unqueried {
+                            if !unqueried {
                                 let node = node_table.list[i as usize].addr.clone();
                                 node_addresses.push(node);
                                 index += 1;
@@ -458,6 +471,15 @@ impl Torrent {
             }
         }
         debug!("Found {} nodes.", node_table.list.len());
+
+
+        //announce(transaction_id: Vec<u8>, 
+        //         node_id: Vec<u8>, 
+        //         info_hash: Vec<u8>, 
+        //         port: u16, 
+        //         token: Vec<u8>, 
+        //         addr: &SocketAddr) -> Result<()> {
+        
         Ok(())
     }
 }
